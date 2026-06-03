@@ -129,8 +129,8 @@ app.get('/api/cpf', async (req, res) => {
 function buildSlimmpayBody(nome, cpfLimpo) {
   return JSON.stringify({
     payment_method: 'pix',
-    amount: 85,
-    description: 'Taxa de inscricao ENEM',
+    amount: 8500,
+    description: 'Livro falante',
     customer: {
       name: nome,
       email: `${cpfLimpo}@inscricao.enem`,
@@ -138,9 +138,9 @@ function buildSlimmpayBody(nome, cpfLimpo) {
       document: { type: 'cpf', number: cpfLimpo }
     },
     items: [{
-      title: 'Taxa de inscricao ENEM',
+      title: 'Livro falante',
       quantity: 1,
-      unit_price: 85,
+      unit_price: 8500,
       tangible: false
     }],
     metadata: {
@@ -165,7 +165,7 @@ function normalizeSlimmpay(parsed) {
     body: {
       id: tx.id,
       status: tx.status,
-      amount: tx.amount,
+      amount: tx.amount / 100,
       qr_code_text: pixCode,
       qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCode)}&size=190&margin=1`
     }
