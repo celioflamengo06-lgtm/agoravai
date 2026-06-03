@@ -21,13 +21,37 @@ if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY) {
 }
 
 // ── Helper GET nativo ─────────────────────────────────────────────────────────
-function httpGet(url) {
+function httpGet(url, redirectCount) {
+  redirectCount = redirectCount || 0;
+  if (redirectCount > 5) return Promise.reject(new Error('Muitos redirects'));
+
   return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
-      let data = '';
-      res.on('data', chunk => { data += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, text: data }));
-    }).on('error', reject);
+    const urlObj = new URL(url);
+    const req = https.get(
+      {
+        hostname: urlObj.hostname,
+        path: urlObj.pathname + urlObj.search,
+        timeout: 15000,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; CPF-Proxy/1.0)',
+        },
+      },
+      (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          const loc = res.headers.location.startsWith('http')
+            ? res.headers.location
+            : `${urlObj.protocol}//${urlObj.hostname}${res.headers.location}`;
+          resolve(httpGet(loc, redirectCount + 1));
+          return;
+        }
+        let data = '';
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, text: data }));
+      }
+    );
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
+    req.on('error', reject);
   });
 }
 
@@ -69,9 +93,23 @@ app.get('/api/cpf', async (req, res) => {
   }
 
   try {
-    const url = `https://magmadatahub.com/api.php?token=${process.env.CPF_API_TOKEN}&cpf=${cpfLimpo}`;
+    const baseUrl = process.env.CPF_API_URL || 'https://magmadatahub.com/api.php';
+    const url = `${baseUrl}?token=${encodeURIComponent(process.env.CPF_API_TOKEN)}&cpf=${cpfLimpo}`;
     const result = await httpGet(url);
-    const data = JSON.parse(result.text);
+
+    let data;
+    try {
+      data = JSON.parse(result.text);
+    } catch (_) {
+      const status = result.status;
+      if (status === 403) {
+        return res.status(502).json({ success: false, erro: 'Acesso bloqueado pela API. Verifique CPF_API_TOKEN no .env.' });
+      }
+      if ([520, 502, 503].includes(status)) {
+        return res.status(502).json({ success: false, erro: 'Servidor da API de CPF indisponível no momento.' });
+      }
+      return res.status(502).json({ success: false, erro: 'Resposta inválida da API de CPF.' });
+    }
 
     if (supabase && data.nome) {
       await supabase.from('leads').upsert(
@@ -83,7 +121,7 @@ app.get('/api/cpf', async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error('[CPF]', err.message);
-    res.status(502).json({ success: false, erro: 'Erro ao consultar CPF.' });
+    res.status(502).json({ success: false, erro: 'Erro ao consultar CPF: ' + err.message });
   }
 });
 
