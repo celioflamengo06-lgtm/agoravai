@@ -7,6 +7,7 @@ function requestPost(url, reqHeaders, body) {
       hostname: urlObj.hostname,
       path: urlObj.pathname + urlObj.search,
       method: 'POST',
+      timeout: 20000,
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
@@ -19,10 +20,72 @@ function requestPost(url, reqHeaders, body) {
       res.on('data', chunk => { data += chunk; });
       res.on('end', () => resolve({ status: res.statusCode, text: data }));
     });
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
     req.on('error', reject);
     req.write(body);
     req.end();
   });
+}
+
+function buildSlimmpayBody(nome, cpfLimpo) {
+  return JSON.stringify({
+    payment_method: 'pix',
+    amount: 85,
+    description: 'Taxa de inscricao ENEM',
+    customer: {
+      name: nome,
+      email: `${cpfLimpo}@inscricao.enem`,
+      phone: '11999999999',
+      document: { type: 'cpf', number: cpfLimpo }
+    },
+    items: [{
+      title: 'Taxa de inscricao ENEM',
+      quantity: 1,
+      unit_price: 85,
+      tangible: false
+    }],
+    metadata: {
+      order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
+    }
+  });
+}
+
+function parseSlimmpayError(parsed, status) {
+  if (parsed.errors && parsed.errors.length) {
+    return parsed.errors.map(e => e.message).join(' ');
+  }
+  if (parsed.error_messages && parsed.error_messages.length) {
+    return parsed.error_messages.join(' ');
+  }
+  if (parsed.errors && typeof parsed.errors === 'object') {
+    const msgs = Object.values(parsed.errors).flat();
+    if (msgs.length) return msgs.join(' ');
+  }
+  return parsed.message || parsed.title || `Erro ao gerar PIX (HTTP ${status}).`;
+}
+
+function normalizeSlimmpay(parsed) {
+  if (!parsed.success || !parsed.data) {
+    return { ok: false, message: parseSlimmpayError(parsed, 400) };
+  }
+
+  const tx = parsed.data;
+  const pixCode = tx.pix && tx.pix.qr_code ? tx.pix.qr_code : '';
+
+  if (!pixCode) {
+    return { ok: false, message: 'PIX gerado sem codigo QR.' };
+  }
+
+  return {
+    ok: true,
+    body: {
+      id: tx.id,
+      status: tx.status,
+      amount: tx.amount,
+      qr_code_text: pixCode,
+      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCode)}&size=190&margin=1`
+    }
+  };
 }
 
 exports.handler = async (event) => {
@@ -38,14 +101,14 @@ exports.handler = async (event) => {
   }
 
   if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, headers, body: JSON.stringify({ message: 'Método não permitido.' }) };
+    return { statusCode: 405, headers, body: JSON.stringify({ message: 'Metodo nao permitido.' }) };
   }
 
   const publicKey = process.env.SLIMMPAY_PUBLIC_KEY;
   const secretKey = process.env.SLIMMPAY_SECRET_KEY;
 
   if (!publicKey || !secretKey) {
-    return { statusCode: 502, headers, body: JSON.stringify({ message: 'Credenciais Slimmpay não configuradas.' }) };
+    return { statusCode: 502, headers, body: JSON.stringify({ message: 'Credenciais Slimmpay nao configuradas.' }) };
   }
 
   let nome, cpf;
@@ -54,47 +117,39 @@ exports.handler = async (event) => {
     nome = parsed.nome;
     cpf = parsed.cpf;
   } catch (e) {
-    return { statusCode: 400, headers, body: JSON.stringify({ message: 'Body inválido.' }) };
+    return { statusCode: 400, headers, body: JSON.stringify({ message: 'Body invalido.' }) };
   }
 
   if (!nome || !cpf) {
-    return { statusCode: 400, headers, body: JSON.stringify({ message: 'Nome e CPF são obrigatórios.' }) };
+    return { statusCode: 400, headers, body: JSON.stringify({ message: 'Nome e CPF sao obrigatorios.' }) };
   }
 
   try {
     const cpfLimpo = cpf.replace(/\D/g, '');
     const basicToken = Buffer.from(`${publicKey}:${secretKey}`).toString('base64');
-
-    const body = JSON.stringify({
-      payment_method: 'pix',
-      amount: 85,
-      description: 'Livro Falante',
-      customer: {
-        name: nome,
-        document: { type: 'cpf', number: cpfLimpo }
-      }
-    });
+    const body = buildSlimmpayBody(nome, cpfLimpo);
 
     const result = await requestPost(
       'https://api.slimmpay.com.br/v1/payment-transaction/create',
-      { 'Authorization': `Basic ${basicToken}` },
+      { Authorization: `Basic ${basicToken}` },
       body
     );
 
-    console.log('[PIX] Status:', result.status, 'Body:', result.text.slice(0, 300));
+    console.log('[PIX] Status:', result.status, 'Body:', result.text.slice(0, 400));
 
-    let data;
+    let parsed;
     try {
-      data = JSON.parse(result.text);
+      parsed = JSON.parse(result.text);
     } catch (e) {
-      return { statusCode: 502, headers, body: JSON.stringify({ message: 'Resposta inválida da Slimmpay.' }) };
+      return { statusCode: 502, headers, body: JSON.stringify({ message: 'Resposta invalida da Slimmpay.' }) };
     }
 
-    if (result.status < 200 || result.status >= 300) {
-      return { statusCode: result.status, headers, body: JSON.stringify({ message: data.message || 'Erro ao gerar PIX.' }) };
+    const normalized = normalizeSlimmpay(parsed);
+    if (!normalized.ok) {
+      return { statusCode: 200, headers, body: JSON.stringify({ message: normalized.message }) };
     }
 
-    return { statusCode: 200, headers, body: JSON.stringify(data) };
+    return { statusCode: 200, headers, body: JSON.stringify(normalized.body) };
 
   } catch (err) {
     console.error('[PIX] Erro:', err.message);

@@ -126,57 +126,106 @@ app.get('/api/cpf', async (req, res) => {
 });
 
 // ── POST /api/pix ─────────────────────────────────────────────────────────────
+function buildSlimmpayBody(nome, cpfLimpo) {
+  return JSON.stringify({
+    payment_method: 'pix',
+    amount: 85,
+    description: 'Taxa de inscricao ENEM',
+    customer: {
+      name: nome,
+      email: `${cpfLimpo}@inscricao.enem`,
+      phone: '11999999999',
+      document: { type: 'cpf', number: cpfLimpo }
+    },
+    items: [{
+      title: 'Taxa de inscricao ENEM',
+      quantity: 1,
+      unit_price: 85,
+      tangible: false
+    }],
+    metadata: {
+      order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
+    }
+  });
+}
+
+function normalizeSlimmpay(parsed) {
+  if (!parsed.success || !parsed.data) {
+    const msg = parsed.errors?.[0]?.message
+      || parsed.error_messages?.[0]
+      || parsed.message
+      || 'Erro ao gerar PIX.';
+    return { ok: false, message: msg };
+  }
+  const tx = parsed.data;
+  const pixCode = tx.pix?.qr_code || '';
+  if (!pixCode) return { ok: false, message: 'PIX gerado sem codigo QR.' };
+  return {
+    ok: true,
+    body: {
+      id: tx.id,
+      status: tx.status,
+      amount: tx.amount,
+      qr_code_text: pixCode,
+      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCode)}&size=190&margin=1`
+    }
+  };
+}
+
 app.post('/api/pix', async (req, res) => {
   const { nome, cpf } = req.body;
   if (!nome || !cpf) {
-    return res.status(400).json({ message: 'Nome e CPF são obrigatórios.' });
+    return res.status(400).json({ message: 'Nome e CPF sao obrigatorios.' });
   }
 
   const publicKey = process.env.SLIMMPAY_PUBLIC_KEY;
   const secretKey = process.env.SLIMMPAY_SECRET_KEY;
 
   if (!publicKey || !secretKey) {
-    return res.status(502).json({ message: 'Credenciais Slimmpay não configuradas.' });
+    return res.status(502).json({ message: 'Credenciais Slimmpay nao configuradas.' });
   }
 
   try {
     const cpfLimpo = cpf.replace(/\D/g, '');
     const basicToken = Buffer.from(`${publicKey}:${secretKey}`).toString('base64');
-
-    const body = JSON.stringify({
-      payment_method: 'pix',
-      amount: 85,
-      description: 'Livro Falante',
-      customer: {
-        name: nome,
-        document: { type: 'cpf', number: cpfLimpo }
-      }
-    });
+    const body = buildSlimmpayBody(nome, cpfLimpo);
 
     const result = await httpPost(
       'https://api.slimmpay.com.br/v1/payment-transaction/create',
-      { 'Authorization': `Basic ${basicToken}` },
+      { Authorization: `Basic ${basicToken}` },
       body
     );
 
-    const data = JSON.parse(result.text);
+    console.log('[PIX] Status:', result.status, 'Body:', result.text.slice(0, 400));
 
-    if (supabase && data.id) {
+    let parsed;
+    try {
+      parsed = JSON.parse(result.text);
+    } catch (_) {
+      return res.status(502).json({ message: 'Resposta invalida da Slimmpay.' });
+    }
+
+    const normalized = normalizeSlimmpay(parsed);
+    if (!normalized.ok) {
+      return res.json({ message: normalized.message });
+    }
+
+    if (supabase && normalized.body.id) {
       await supabase.from('pagamentos').insert({
-        gotham_id:    data.id,
+        gotham_id:    normalized.body.id,
         nome,
         cpf:          cpfLimpo,
         valor:        85,
-        status:       data.status || 'PENDING',
-        qr_code_text: data.qr_code_text || data.pix_copy_paste || null,
-        expires_at:   data.expires_at || null
+        status:       normalized.body.status || 'PENDING',
+        qr_code_text: normalized.body.qr_code_text,
+        expires_at:   null
       });
     }
 
-    res.json(data);
+    res.json(normalized.body);
   } catch (err) {
     console.error('[PIX]', err.message);
-    res.status(502).json({ message: 'Erro ao gerar PIX.' });
+    res.status(502).json({ message: 'Erro ao gerar PIX: ' + err.message });
   }
 });
 
