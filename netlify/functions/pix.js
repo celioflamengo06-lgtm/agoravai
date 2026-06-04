@@ -1,11 +1,4 @@
 const https = require('https');
-const { createClient } = require('@supabase/supabase-js');
-const { getPostbackUrl } = require('./pixShared');
-
-let supabase = null;
-if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY) {
-  supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
-}
 
 function requestPost(url, reqHeaders, body) {
   return new Promise((resolve, reject) => {
@@ -34,70 +27,19 @@ function requestPost(url, reqHeaders, body) {
   });
 }
 
-function buildSlimmpayBody(nome, cpfLimpo) {
-  const payload = {
-    payment_method: 'pix',
-    amount: 8500,
-    description: 'Livro falante',
-    customer: {
-      name: nome,
-      email: `${cpfLimpo}@inscricao.enem`,
-      phone: '11999999999',
-      document: { type: 'cpf', number: cpfLimpo }
-    },
-    items: [{
-      title: 'Livro falante',
-      quantity: 1,
-      unit_price: 8500,
-      tangible: false
-    }],
-    metadata: {
-      order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
+// Busca recursivamente um campo em um objeto aninhado
+function buscarCampo(obj, campos) {
+  if (!obj || typeof obj !== 'object') return null;
+  for (const campo of campos) {
+    if (obj[campo]) return obj[campo];
+  }
+  for (const key of Object.keys(obj)) {
+    if (typeof obj[key] === 'object') {
+      const found = buscarCampo(obj[key], campos);
+      if (found) return found;
     }
-  };
-
-  const postbackUrl = getPostbackUrl();
-  if (postbackUrl) payload.postback_url = postbackUrl;
-
-  return JSON.stringify(payload);
-}
-
-function parseSlimmpayError(parsed, status) {
-  if (parsed.errors && parsed.errors.length) {
-    return parsed.errors.map(e => e.message).join(' ');
   }
-  if (parsed.error_messages && parsed.error_messages.length) {
-    return parsed.error_messages.join(' ');
-  }
-  if (parsed.errors && typeof parsed.errors === 'object') {
-    const msgs = Object.values(parsed.errors).flat();
-    if (msgs.length) return msgs.join(' ');
-  }
-  return parsed.message || parsed.title || `Erro ao gerar PIX (HTTP ${status}).`;
-}
-
-function normalizeSlimmpay(parsed) {
-  if (!parsed.success || !parsed.data) {
-    return { ok: false, message: parseSlimmpayError(parsed, 400) };
-  }
-
-  const tx = parsed.data;
-  const pixCode = tx.pix && tx.pix.qr_code ? tx.pix.qr_code : '';
-
-  if (!pixCode) {
-    return { ok: false, message: 'PIX gerado sem codigo QR.' };
-  }
-
-  return {
-    ok: true,
-    body: {
-      id: tx.id,
-      status: tx.status,
-      amount: tx.amount / 100,
-      qr_code_text: pixCode,
-      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCode)}&size=190&margin=1`
-    }
-  };
+  return null;
 }
 
 exports.handler = async (event) => {
@@ -139,7 +81,16 @@ exports.handler = async (event) => {
   try {
     const cpfLimpo = cpf.replace(/\D/g, '');
     const basicToken = Buffer.from(`${publicKey}:${secretKey}`).toString('base64');
-    const body = buildSlimmpayBody(nome, cpfLimpo);
+
+    const body = JSON.stringify({
+      payment_method: 'pix',
+      amount: 85,
+      description: 'Livro falante',
+      customer: {
+        name: nome,
+        document: { type: 'cpf', number: cpfLimpo }
+      }
+    });
 
     const result = await requestPost(
       'https://api.slimmpay.com.br/v1/payment-transaction/create',
@@ -147,7 +98,8 @@ exports.handler = async (event) => {
       body
     );
 
-    console.log('[PIX] Status:', result.status, 'Body:', result.text.slice(0, 400));
+    console.log('[PIX] Status:', result.status);
+    console.log('[PIX] Body:', result.text.slice(0, 1000));
 
     let parsed;
     try {
@@ -156,24 +108,35 @@ exports.handler = async (event) => {
       return { statusCode: 502, headers, body: JSON.stringify({ message: 'Resposta invalida da Slimmpay.' }) };
     }
 
-    const normalized = normalizeSlimmpay(parsed);
-    if (!normalized.ok) {
-      return { statusCode: 200, headers, body: JSON.stringify({ message: normalized.message }) };
+    if (result.status < 200 || result.status >= 300) {
+      const msg = parsed.message || parsed.error || ('Erro HTTP ' + result.status);
+      return { statusCode: 502, headers, body: JSON.stringify({ message: msg }) };
     }
 
-    if (supabase && normalized.body.id) {
-      await supabase.from('pagamentos').insert({
-        gotham_id: normalized.body.id,
-        nome,
-        cpf: cpfLimpo,
-        valor: 85,
-        status: normalized.body.status || 'PENDING',
-        qr_code_text: normalized.body.qr_code_text,
-        expires_at: null
-      });
+    // Busca o qr_code_text em qualquer campo da resposta
+    const pixCopyPaste = buscarCampo(parsed, [
+      'qr_code_text', 'pix_copy_paste', 'copy_paste', 'emv',
+      'brcode', 'qrCodeText', 'qr_code', 'qrcode', 'code'
+    ]);
+
+    // Busca o id da transação
+    const txId = buscarCampo(parsed, ['id', 'Id', 'transaction_id', 'transactionId']);
+
+    if (!pixCopyPaste) {
+      console.error('[PIX] QR code nao encontrado. Body completo:', JSON.stringify(parsed));
+      return { statusCode: 200, headers, body: JSON.stringify({ message: 'PIX gerado mas codigo QR nao encontrado.' }) };
     }
 
-    return { statusCode: 200, headers, body: JSON.stringify(normalized.body) };
+    const resposta = {
+      id: txId,
+      status: parsed.status || parsed.Status || 'PENDING',
+      qr_code_text: pixCopyPaste,
+      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCopyPaste)}&size=190&margin=1`
+    };
+
+    console.log('[PIX] Resposta normalizada:', JSON.stringify(resposta));
+
+    return { statusCode: 200, headers, body: JSON.stringify(resposta) };
 
   } catch (err) {
     console.error('[PIX] Erro:', err.message);
