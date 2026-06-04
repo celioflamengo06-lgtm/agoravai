@@ -27,21 +27,6 @@ function requestPost(url, reqHeaders, body) {
   });
 }
 
-// Busca recursivamente um campo em um objeto aninhado
-function buscarCampo(obj, campos) {
-  if (!obj || typeof obj !== 'object') return null;
-  for (const campo of campos) {
-    if (obj[campo]) return obj[campo];
-  }
-  for (const key of Object.keys(obj)) {
-    if (typeof obj[key] === 'object') {
-      const found = buscarCampo(obj[key], campos);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
 exports.handler = async (event) => {
   const headers = {
     'Access-Control-Allow-Origin': '*',
@@ -84,11 +69,22 @@ exports.handler = async (event) => {
 
     const body = JSON.stringify({
       payment_method: 'pix',
-      amount: 85,
+      amount: 8500,
       description: 'Livro falante',
       customer: {
         name: nome,
+        phone: '11999999999',
+        email: `${cpfLimpo}@inscricao.br`,
         document: { type: 'cpf', number: cpfLimpo }
+      },
+      items: [{
+        title: 'Livro falante',
+        quantity: 1,
+        unit_price: 8500,
+        tangible: false
+      }],
+      metadata: {
+        order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
       }
     });
 
@@ -99,7 +95,7 @@ exports.handler = async (event) => {
     );
 
     console.log('[PIX] Status:', result.status);
-    console.log('[PIX] Body:', result.text.slice(0, 1000));
+    console.log('[PIX] Body:', result.text.slice(0, 500));
 
     let parsed;
     try {
@@ -108,33 +104,25 @@ exports.handler = async (event) => {
       return { statusCode: 502, headers, body: JSON.stringify({ message: 'Resposta invalida da Slimmpay.' }) };
     }
 
-    if (result.status < 200 || result.status >= 300) {
-      const msg = parsed.message || parsed.error || ('Erro HTTP ' + result.status);
-      return { statusCode: 502, headers, body: JSON.stringify({ message: msg }) };
+    if (!parsed.success || !parsed.data) {
+      const erros = parsed.errors ? parsed.errors.map(e => e.message).join(', ') : 'Erro ao gerar PIX.';
+      console.error('[PIX] Erro:', erros);
+      return { statusCode: 502, headers, body: JSON.stringify({ message: erros }) };
     }
 
-    // Busca o qr_code_text em qualquer campo da resposta
-    const pixCopyPaste = buscarCampo(parsed, [
-      'qr_code_text', 'pix_copy_paste', 'copy_paste', 'emv',
-      'brcode', 'qrCodeText', 'qr_code', 'qrcode', 'code'
-    ]);
+    const tx = parsed.data;
+    const pixCode = tx.pix && tx.pix.qr_code ? tx.pix.qr_code : null;
 
-    // Busca o id da transação
-    const txId = buscarCampo(parsed, ['id', 'Id', 'transaction_id', 'transactionId']);
-
-    if (!pixCopyPaste) {
-      console.error('[PIX] QR code nao encontrado. Body completo:', JSON.stringify(parsed));
-      return { statusCode: 200, headers, body: JSON.stringify({ message: 'PIX gerado mas codigo QR nao encontrado.' }) };
+    if (!pixCode) {
+      return { statusCode: 502, headers, body: JSON.stringify({ message: 'QR Code nao retornado pela Slimmpay.' }) };
     }
 
     const resposta = {
-      id: txId,
-      status: parsed.status || parsed.Status || 'PENDING',
-      qr_code_text: pixCopyPaste,
-      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCopyPaste)}&size=190&margin=1`
+      id: tx.id,
+      status: tx.status || 'PENDING',
+      qr_code_text: pixCode,
+      qr_code: `https://quickchart.io/qr?text=${encodeURIComponent(pixCode)}&size=190&margin=1`
     };
-
-    console.log('[PIX] Resposta normalizada:', JSON.stringify(resposta));
 
     return { statusCode: 200, headers, body: JSON.stringify(resposta) };
 
