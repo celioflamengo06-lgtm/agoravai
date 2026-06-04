@@ -1,4 +1,11 @@
 const https = require('https');
+const { createClient } = require('@supabase/supabase-js');
+const { getPostbackUrl } = require('./pixShared');
+
+let supabase = null;
+if (process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY) {
+  supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
+}
 
 function requestPost(url, reqHeaders, body) {
   return new Promise((resolve, reject) => {
@@ -28,7 +35,7 @@ function requestPost(url, reqHeaders, body) {
 }
 
 function buildSlimmpayBody(nome, cpfLimpo) {
-  return JSON.stringify({
+  const payload = {
     payment_method: 'pix',
     amount: 8500,
     description: 'Livro falante',
@@ -47,7 +54,12 @@ function buildSlimmpayBody(nome, cpfLimpo) {
     metadata: {
       order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
     }
-  });
+  };
+
+  const postbackUrl = getPostbackUrl();
+  if (postbackUrl) payload.postback_url = postbackUrl;
+
+  return JSON.stringify(payload);
 }
 
 function parseSlimmpayError(parsed, status) {
@@ -147,6 +159,18 @@ exports.handler = async (event) => {
     const normalized = normalizeSlimmpay(parsed);
     if (!normalized.ok) {
       return { statusCode: 200, headers, body: JSON.stringify({ message: normalized.message }) };
+    }
+
+    if (supabase && normalized.body.id) {
+      await supabase.from('pagamentos').insert({
+        gotham_id: normalized.body.id,
+        nome,
+        cpf: cpfLimpo,
+        valor: 85,
+        status: normalized.body.status || 'PENDING',
+        qr_code_text: normalized.body.qr_code_text,
+        expires_at: null
+      });
     }
 
     return { statusCode: 200, headers, body: JSON.stringify(normalized.body) };

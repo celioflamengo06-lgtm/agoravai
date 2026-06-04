@@ -10,7 +10,7 @@ create table if not exists leads (
 -- Tabela de pagamentos PIX gerados
 create table if not exists pagamentos (
   id           bigserial primary key,
-  gotham_id    text,
+  gotham_id    text unique,
   nome         text,
   cpf          text,
   valor        numeric(10,2),

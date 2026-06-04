@@ -3,6 +3,7 @@ const express = require('express');
 const path    = require('path');
 const https   = require('https');
 const { createClient } = require('@supabase/supabase-js');
+const { isPaidStatus, parseWebhookPayload, getPostbackUrl } = require('./netlify/functions/pixShared');
 
 const app = express();
 app.use(express.json());
@@ -127,7 +128,7 @@ app.get('/api/cpf', async (req, res) => {
 
 // ── POST /api/pix ─────────────────────────────────────────────────────────────
 function buildSlimmpayBody(nome, cpfLimpo) {
-  return JSON.stringify({
+  const payload = {
     payment_method: 'pix',
     amount: 8500,
     description: 'Livro falante',
@@ -146,7 +147,12 @@ function buildSlimmpayBody(nome, cpfLimpo) {
     metadata: {
       order_id: `enem-${Date.now()}-${cpfLimpo.slice(-4)}`
     }
-  });
+  };
+
+  const postbackUrl = getPostbackUrl() || `http://localhost:${process.env.PORT || 3000}/api/pix-webhook`;
+  payload.postback_url = postbackUrl;
+
+  return JSON.stringify(payload);
 }
 
 function normalizeSlimmpay(parsed) {
@@ -226,6 +232,57 @@ app.post('/api/pix', async (req, res) => {
   } catch (err) {
     console.error('[PIX]', err.message);
     res.status(502).json({ message: 'Erro ao gerar PIX: ' + err.message });
+  }
+});
+
+app.post('/api/pix-webhook', async (req, res) => {
+  try {
+    const info = parseWebhookPayload(req.body);
+    console.log('[PIX-WEBHOOK]', info);
+
+    if (info && supabase) {
+      const paid = isPaidStatus(info.status);
+      const status = info.status || (paid ? 'PAID' : 'PENDING');
+      const { data: rows } = await supabase
+        .from('pagamentos')
+        .update({ status })
+        .eq('gotham_id', info.id)
+        .select('id');
+
+      if (!rows || rows.length === 0) {
+        await supabase.from('pagamentos').insert({ gotham_id: info.id, status, valor: 85 });
+      }
+    }
+
+    res.status(200).send('OK');
+  } catch (err) {
+    console.error('[PIX-WEBHOOK]', err.message);
+    res.status(200).send('OK');
+  }
+});
+
+app.get('/api/pix-status', async (req, res) => {
+  const id = (req.query.id || '').trim();
+  if (!id) return res.status(400).json({ message: 'ID obrigatorio.' });
+
+  if (!supabase) {
+    return res.json({ id, status: 'PENDING', paid: false });
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('pagamentos')
+      .select('status')
+      .eq('gotham_id', id)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    const status = data?.status || 'PENDING';
+    res.json({ id, status, paid: isPaidStatus(status) });
+  } catch (err) {
+    console.error('[PIX-STATUS]', err.message);
+    res.json({ id, status: 'PENDING', paid: false });
   }
 });
 

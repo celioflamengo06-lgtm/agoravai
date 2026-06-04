@@ -716,6 +716,40 @@ function injetarBotao(){
       }, 1800);
     }
 
+    function dispararPurchasePix(txId){
+      var key = 'pix_purchase_' + txId;
+      if(sessionStorage.getItem(key) === '1') return;
+      sessionStorage.setItem(key, '1');
+      if(typeof fbq === 'function') {
+        fbq('track', 'Purchase', {value: 85.00, currency: 'BRL', content_name: 'Livro falante'});
+      }
+    }
+
+    function monitorarPagamentoPix(txId, statusEl){
+      if(!txId) return null;
+      var tentativas = 0;
+      var max = 600;
+      var intervalId = setInterval(function(){
+        tentativas++;
+        if(tentativas > max){ clearInterval(intervalId); return; }
+        fetch('/api/pix-status?id=' + encodeURIComponent(txId))
+          .then(function(r){ return r.json(); })
+          .then(function(st){
+            if(st && st.paid){
+              clearInterval(intervalId);
+              dispararPurchasePix(txId);
+              if(statusEl){
+                statusEl.textContent = 'Pagamento confirmado! Sua inscrição foi registrada.';
+                statusEl.style.color = '#168821';
+                statusEl.style.fontWeight = '700';
+              }
+            }
+          })
+          .catch(function(){});
+      }, 3000);
+      return intervalId;
+    }
+
     function mostrarPagamentoPix(ancorEl){
       if(!ancorEl||!ancorEl.parentElement) return;
 
@@ -800,17 +834,23 @@ function injetarBotao(){
             });
             bubble.appendChild(copyBtn);
 
+            var statusP = document.createElement('p');
+            statusP.style.cssText = 'margin:8px 0 0;font-size:12px;color:#888;text-align:center;';
+            statusP.textContent = 'Aguardando confirmação do pagamento...';
+            bubble.appendChild(statusP);
+
             var expP = document.createElement('p');
-            expP.style.cssText = 'margin:0;font-size:11px;color:#888;text-align:center;';
+            expP.style.cssText = 'margin:4px 0 0;font-size:11px;color:#888;text-align:center;';
             expP.textContent = 'O QR Code expira em 30 minutos. Após o pagamento, sua inscrição será confirmada automaticamente.';
             bubble.appendChild(expP);
+
+            if(data.id) monitorarPagamentoPix(data.id, statusP);
           }
 
           ancorEl.parentElement.insertBefore(balao, ancorEl.nextSibling);
           ultimoBalao = balao;
           btn.style.display = 'none';
           cover.style.display = 'none';
-          if(typeof fbq === 'function') fbq('track', 'Purchase', {value: 85.00, currency: 'BRL'});
           setTimeout(function(){ balao.scrollIntoView({behavior:'smooth',block:'start'}); }, 80);
         } else {
           var errMsg = (data && data.message) ? data.message : 'Erro ao gerar o PIX.';
